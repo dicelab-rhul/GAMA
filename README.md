@@ -168,3 +168,20 @@ You can refer to [unit_tests](unit_tests) for examples.
 Agnieszka Mensfelt </br>
 Kostas Stathis </br>
 Vince Trencsenyi
+
+## Citing This Work
+
+```bibtex
+@inproceedings{mensfelt2025gama,
+  author={Agnieszka Mensfelt and Kostas Stathis and Vince Tencsenyi},
+  title={Generative Agents for Multi-Agent Autoformalization of Interaction Scenarios},
+  year={2025},
+  booktitle = {Proceedings of the 28th European Conference on Artificial Intelligence (ECAI 2025)},
+  series    = {Frontiers in Artificial Intelligence and Applications},
+  volume    = {413},
+  pages     = {3759--3766},
+  publisher = {IOS Press},
+  year      = {2025},
+  doi       = {10.3233/FAIA251256}
+}
+```
