@@ -12,7 +12,6 @@ from magif.utils.base_lm import BaseLM
 from magif.utils.utils import AgentStatus, Mode, generate_agent_name, read_file, parse_axioms, process_trace, set_default, normalize_path
 from typing import Optional
 
-
 class Agent:
 	"""
 	Represents an agent participating in a tournament.
@@ -30,12 +29,14 @@ class Agent:
 	    strategy_name (str): Name of the strategy used by the agent (default: "unnamed_strategy").
 	    moves (list): List of moves made by the agent during the game.
 	    payoffs (list): List of payoffs received by the agent in different rounds.
+		websocket (WebSocket): A websocket instance to send messages to UI.
 	"""
 
 	def __init__(self,
 				 llm: Optional[BaseLM] = GPT4,
 				 max_attempts: Optional[int] = 1,
-				 autoformalization_on: Optional[bool] = True):
+				 autoformalization_on: Optional[bool] = True,
+				 websocket: Optional["WebSocket"] = None):
 		"""
 		Initializes an empty Agent.
 
@@ -43,6 +44,8 @@ class Agent:
 		    llm (Optional[BaseLM]): The language model used for autoformalization (default is GPT4).
 		    max_attempts (Optional[int]): Maximum number of attempts for autoformalization attempts (default is 1).
 		    autoformalization_on (Optional[bool]): Flag to enable autoformalization functionality (default is True).
+			websocket (WebSocket): A websocket instance to send messages to UI.
+
 
 		Raises:
 		    ValueError: If neither the required data nor the JSON configuration is provided.
@@ -50,6 +53,7 @@ class Agent:
 		# Initialize memory and game objects to manage state.
 		self.memory = Memory()
 		self.game = Game()
+		self.websocket = websocket
 
 		# Load the solver logic and initialize the solver.
 		solver_string = read_file(normalize_path("magif/solver/solver.pl"))
@@ -66,10 +70,11 @@ class Agent:
 		self.mind = None
 		self.strategy_name = "unnamed_strategy"
 
-	def initialize(self,
+	async def initialize(self,
 				   game_data: Optional[DataObject] = None,
 				   strategy_data: Optional[DataObject] = None,
-				   agent_json: Optional[str] = None
+				   agent_json: Optional[str] = None,
+       			   agent_json_path: Optional[str] = None
 				   ):
 		"""
 		Initializes an Agent instance with game and strategy data or a JSON configuration.
@@ -79,20 +84,64 @@ class Agent:
 		    strategy_data (Optional[DataObject]): The strategy data for initialization.
 		    agent_json (Optional[str]): Path to a JSON file for initialization.
 		"""
-
+  
+		logger.debug(f"Initializing agent.")	
+  
 		# Initialize the agent's mind for decision-making and set default strategy name.
 		self.mind = Mind(self)
 
 		# Initialize the agent either from a JSON file or provided data.
-		if agent_json is not None:
-			self._init_from_json(agent_json)
+		if agent_json_path is not None:
+			await self._init_from_json(agent_json_path=agent_json_path)
+		elif agent_json is not None:
+			await self._init_from_json(agent_json=agent_json)
 		elif game_data is not None and strategy_data is not None:
-			self._init_from_data(game_data, strategy_data)
+			await self._init_from_data(game_data, strategy_data)
 		else:
 			raise ValueError("Invalid arguments provided. Either provide game_data and strategy_data, or agent_json.")
 
+	async def send_message(self, message: str, logger):
+		logger(message)
+      
+		if self.websocket:
+			await self.websocket.send_text(
+				json.dumps({
+					"type": "info",
+					"data": message
+				})
+			)
+   
+		return
 
-	def from_data(self, game_data: DataObject, strategy_data: DataObject):
+	async def send_agent(self):
+		game = self.game
+
+		trace_messages = self.autoformalizer.trace_messages if self.autoformalizer else []
+		attempts = self.autoformalizer.attempts if self.autoformalizer else 0
+
+		logger.debug(f"Sending agent log to UI, , {self.name}, {self.strategy_name}")
+ 
+		agent_log = {
+			"name": self.name,
+			"strategyName": self.strategy_name,
+			"strategyRules": game.strategy_rules,
+			"status": self.status.value,
+			"gameRules": game.game_rules,
+			"gameMoves": game.game_moves,
+			"gamePlayers": game.game_players,
+			"defaultMove": game.default_move,
+			"moves": self.memory.moves,
+			"traceMessages": trace_messages,
+			"attempts": attempts
+		}
+		
+		if self.websocket:
+			await self.websocket.send_text(json.dumps({
+				"type": "agent",
+				"data": json.dumps(agent_log)
+			}))
+
+	async def from_data(self, game_data: DataObject, strategy_data: DataObject):
 		"""
 		Creates an Agent instance using game and strategy data.
 
@@ -103,10 +152,10 @@ class Agent:
 		Returns:
 		    Agent: An initialized Agent instance.
 		"""
-		self.initialize(game_data=game_data, strategy_data=strategy_data)
+		await self.initialize(game_data=game_data, strategy_data=strategy_data)
 
 
-	def from_json(self, agent_json: str):
+	async def from_json(self, agent_json: str):
 		"""
 		Creates an Agent instance using a JSON configuration file.
 
@@ -116,15 +165,46 @@ class Agent:
 		Returns:
 		    Agent: An initialized Agent instance.
 		"""
-		self.initialize(agent_json=agent_json)
+		await self.initialize(agent_json=agent_json)
+	
+	async def iterate_rules(self, prolog_code: str):
+		"""
+		Iterate through the rules of the solver, game, and strategy.
+		"""
+  
+		self.game.game_rules = prolog_code
+		self.solver.game_string = self.game.game_rules
+    
+		trace = await self._load_rules(prolog_code, reload_solver=True)
+		await self.send_message(f"Rules Loaded: { self.status }", logger.debug)
+  
+		if self.status != AgentStatus.CORRECT:
+			processed_trace = process_trace(trace, prolog_code)
+			return self.status.value, processed_trace
 
+		return self.status.value, []
+
+	async def user_interaction(self, move: str):
+		"""
+		Handles user interaction by updating the agent's memory with the action taken.
+
+		Args:
+		    action (str): The action taken by the user, which will be recorded in the agent's memory.
+		"""
+		await self.mind.act()
+  
+		await self.mind.observe(move)
+		await self.mind.think()
+  
+		await self.send_message(f"User interaction recorded: { move }", logger.debug)
+  
 	def release_solver(self):
 		"""
 		Releases Prolog solver thread.
 		"""
 		self.solver.release()
 
-	def _init_from_data(self, game_data: DataObject, strategy_data: DataObject):
+	async def _init_from_data(self, game_data: DataObject, strategy_data: DataObject):
 		"""
 		Initializes the agent using game and strategy data.
 
@@ -133,19 +213,19 @@ class Agent:
 		    strategy_data (DataObject): Strategy-related data for the agent.
 		"""
 		self.name = generate_agent_name(3)
-		self._init_game_and_strategy(game_data, strategy_data)
+		await self._init_game_and_strategy(game_data, strategy_data)
 
-	def _init_from_json(self, agent_json: str):
+	async def _init_from_json(self, agent_json_path: Optional[str]=None, agent_json: Optional[object]=None):
 		"""
 		Initializes the agent using a JSON configuration file.
 
 		Args:
 		    agent_json (str): Path to the JSON file containing initialization data.
 		"""
-		game_data, strategy_data = self.load(agent_json)
-		self._init_game_and_strategy(game_data, strategy_data)
+		game_data, strategy_data = self.load(agent_json_path, agent_json)
+		await self._init_game_and_strategy(game_data, strategy_data)
 
-	def _init_game_and_strategy(self, game_data, strategy_data):
+	async def _init_game_and_strategy(self, game_data, strategy_data):
 		"""
 		Sets up the game and strategy data for the agent.
 
@@ -153,17 +233,20 @@ class Agent:
 		    game_data (DataObject): Game data object for the agent.
 		    strategy_data (DataObject): Strategy data object for the agent.
 		"""
-		logger.debug(f"Agent {self.name} is {self.status}.")
-		self.set_game(game_data, reload_solver=False)
+		await self.send_message(f"Agent {self.name} is {self.status}.", logger.debug)
+
+		await self.set_game(game_data, reload_solver=False)
 
 		if self.status == AgentStatus.CORRECT:
-			self.set_strategy(strategy_data, reload_solver=False)
+			await self.set_strategy(strategy_data, reload_solver=False)
 			if self.status == AgentStatus.CORRECT:
-				logger.info(
-					f"Agent {self.name} with players {self.game.game_players} and moves {self.game.game_moves} is "
-					f"correctly initialized.")
+				await self.send_message(
+        			f"Agent {self.name} with players {self.game.game_players} and moves {self.game.game_moves} is "
+					f"correctly initialized.", 
+     				logger.info
+    			)
 		else:
-			logger.info(f"Agent's {self.name} initialization failed with status {self.status.value}.")
+			await self.send_message(f"Agent's {self.name} initialization failed with status {self.status.value}.", logger.info)
 
 	def autoformalize(self, parser, trace_processor):
 		"""
@@ -181,7 +264,7 @@ class Agent:
 		rules, status = self.autoformalizer.autoformalize(self, parser, trace_processor)
 		return rules, status
 
-	def set_game(self, game_object: DataObject, reload_solver=True):
+	async def set_game(self, game_object: DataObject, reload_solver=True):
 		"""
 		Sets up the game rules and initializes the game environment for the agent.
 
@@ -203,7 +286,7 @@ class Agent:
 
 		# If not in autoformalization mode, load the rules into the solver.
 		if game_object.mode != Mode.AUTOFORMALIZATION:
-			self._load_rules(self.game.game_rules, reload_solver)
+			await self._load_rules(self.game.game_rules, reload_solver)
 
 		# If the game rules are correct, extract game variables and default moves.
 		if self.status == AgentStatus.CORRECT:
@@ -215,7 +298,7 @@ class Agent:
 		# Return whether the game setup was successful and the current status.
 		return self.status == AgentStatus.CORRECT, self.status
 
-	def set_strategy(self, strategy_object: DataObject, reload_solver=True):
+	async def set_strategy(self, strategy_object: DataObject, reload_solver=True):
 		"""
 		Sets up the strategy rules for the agent.
 
@@ -237,7 +320,7 @@ class Agent:
 
 		# If not in autoformalization mode, load the rules into the solver.
 		if strategy_object.mode != Mode.AUTOFORMALIZATION:
-			self._load_rules(self.game.strategy_rules, reload_solver)
+			await self._load_rules(self.game.strategy_rules, reload_solver)
 
 		if self.status == AgentStatus.CORRECT:
 			# If the strategy rules are correct, extract the strategy name if available.
@@ -298,7 +381,7 @@ class Agent:
 		else:
 			raise RuntimeError(f"Unknown mode {data_object.mode}")
 
-	def _load_rules(self, rules, reload_solver):
+	async def _load_rules(self, rules, reload_solver):
 		"""
 		Loads rules into the solver and validates them.
 
@@ -318,10 +401,12 @@ class Agent:
 			# Validate the rules with the current solver.
 			valid, trace = self.solver.validate(rules)
 		if not valid:
-			logger.debug(f"Trying to load invalid Prolog code, trace: {trace}")
+			await self.send_message(f"Trying to load invalid Prolog code, trace: {trace}", logger.info)
 
 		# Update the agent's status based on the validation result.
 		self.status = AgentStatus.CORRECT if valid else AgentStatus.SYNTACTIC_ERROR
+  
+		return trace
 
 	def _extract_game_variables(self) -> bool:
 		"""
@@ -394,6 +479,29 @@ class Agent:
 		"""
 		return move in self.game.get_possible_moves()
 
+	def agent_log(self):
+		game = self.game
+
+		trace_messages = self.autoformalizer.trace_messages if self.autoformalizer else []
+		attempts = self.autoformalizer.attempts if self.autoformalizer else 0
+
+		# Create a dictionary capturing the agent's state.
+		return {
+			"name": self.name,
+			"strategy_name": self.strategy_name,
+			"strategy_rules": game.strategy_rules,
+			"status": self.status.value,
+			"game_rules": game.game_rules,
+			"game_moves": game.game_moves,
+			"game_players": game.game_players,
+			"default_move": game.default_move,
+			"moves": self.memory.moves,
+			"payoffs": self.memory.payoffs,
+			"total_payoff": self.mind.get_total_payoff(),
+			"trace_messages": trace_messages,
+			"attempts": attempts
+		}  
+   
 	def save(self, save_dir):
 		"""
 		Saves the agent's state to a JSON file.
@@ -408,33 +516,13 @@ class Agent:
 		    OSError: If the file cannot be written to the specified directory.
 		"""
 		# Reference the current game object for convenience.
-		game = self.game
-
-		trace_messages = self.autoformalizer.trace_messages if self.autoformalizer else []
-		attempts = self.autoformalizer.attempts if self.autoformalizer else 0
-
-		# Create a dictionary capturing the agent's state.
-		agent_log = {
-			"name": self.name,
-			"strategy_name": self.strategy_name,
-			"strategy_rules": game.strategy_rules,
-			"status": self.status.value,
-			"game_rules": game.game_rules,
-			"game_moves": game.game_moves,
-			"game_players": game.game_players,
-			"default_move": game.default_move,
-			"moves": self.memory.moves,
-			"payoffs": self.memory.payoffs,
-			"total_payoff": self.mind.get_total_payoff(),
-			"trace_messages": trace_messages,
-			"attempts": attempts
-		}
+		agent_data = self.agent_log()
 
 		# Construct the file path and save the JSON file.
 		with open(os.path.join(save_dir, f"agent_{self.name}.json"), "w") as f:
-			json.dump(agent_log, f, indent=2, default=set_default)
+			json.dump(agent_data, f, indent=2, default=set_default)
 
-	def load(self, agent_json_path):
+	def load(self, agent_json_path: Optional[str], agent_json: Optional[str]):
 		"""
 		Loads the agent's state from a JSON file.
 
@@ -451,12 +539,15 @@ class Agent:
 		    FileNotFoundError: If the specified JSON file does not exist.
 		    JSONDecodeError: If the file is not a valid JSON file.
 		"""
-		if not os.path.exists(agent_json_path):
-			raise FileNotFoundError(f"No saved agent file found at {agent_json_path}")
-
-		# Load the JSON file and parse the agent state.
-		with open(agent_json_path, "r") as f:
-			agent_log = json.load(f)
+		if agent_json_path is not None:
+			if not os.path.exists(agent_json_path):
+				raise FileNotFoundError(f"No saved agent file found at {agent_json_path}")
+		
+			# Load the JSON file and parse the agent state.
+			with open(agent_json_path, "r") as f:
+				agent_log = json.load(f)
+		else:
+			agent_log = agent_json
 
 		# Restore agent attributes from the loaded JSON data.
 		self.name = agent_log["name"]

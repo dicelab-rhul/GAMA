@@ -2,7 +2,7 @@ from magif.utils.base_lm import BaseLM
 from lms.gpt4 import GPT4
 from typing import Optional
 from magif.utils.utils import AgentStatus
-
+from magif.utils.setup_logger import logger
 
 class Autoformalizer:
 	"""
